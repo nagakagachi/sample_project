@@ -82,7 +82,6 @@ namespace ngl::fwk
 
         const auto proxy_id = entity_proxy_buffer->Alloc();// 対応するTypeのBufferから確保.
 
-        assert(GfxSceneEntityId::IsValid(proxy_id));
         GfxProxyInfo proxy_info{};
         {
             proxy_info.scene_ = this;
@@ -123,7 +122,7 @@ namespace ngl::fwk
         // 対応するProxyをSceneのBuffer上に確保.
         proxy_info_ = scene->AllocProxy<ENTITY_CLASS_TYPE>();
 
-        return true;
+        return GfxSceneEntityId::IsValid(proxy_info_.proxy_id_);
     }
     template<typename ENTITY_CLASS_TYPE, typename PROXY_CLASS_TYPE>
     void GfxSceneEntityBase<ENTITY_CLASS_TYPE, PROXY_CLASS_TYPE>::Finalize()
@@ -180,7 +179,6 @@ namespace ngl::fwk
                     }
                 }
 
-                assert(0 <= register_location);
                 if (0 > register_location)
                 {
                     return {};

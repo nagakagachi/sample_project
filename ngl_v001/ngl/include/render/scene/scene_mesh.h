@@ -35,14 +35,13 @@ namespace ngl::gfx::scene
 
         bool Initialize(rhi::DeviceDep* p_device, fwk::GfxScene* gfx_scene, const res::ResourceHandle<ResMeshData>& res_mesh, std::shared_ptr<gfx::MeshData> override_mesh_shape_data = {}, const char* material_name = "opaque_standard")
         {
-            if (!gfx_mesh_entity_.Initialize(gfx_scene))
-            {
-                assert(false);
-            }
+            if (!res_mesh.IsValid() || !gfx_mesh_entity_.Initialize(gfx_scene))
+                return false;
 
             if (!model_.Initialize(p_device, res_mesh, override_mesh_shape_data, material_name))
             {
-                assert(false);
+                gfx_mesh_entity_.Finalize();
+                return false;
             }
 
             return true;

@@ -156,6 +156,7 @@ namespace ngl
 
 			// RHIオブジェクトの参照ハンドルの破棄で呼び出されるオブジェクト破棄依頼関数.
 			void DestroyRhiObject(IRhiObject* p) override;
+			u64 GetPendingReleaseBytes() const { return gb_.GetPendingAllocationBytes(); }
 
 		private:
 			Desc	desc_ = {};

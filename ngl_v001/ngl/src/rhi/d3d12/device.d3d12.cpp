@@ -40,7 +40,8 @@ namespace ngl
 				if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)))
 				{
 					std::cout << "[ERROR] SerializeRootSignature" << std::endl;
-					std::wcout << static_cast<wchar_t*>(error->GetBufferPointer()) << std::endl;
+					if (error)
+						std::cerr.write(static_cast<const char*>(error->GetBufferPointer()), error->GetBufferSize());
 					assert(false);
 					return false;
 				}

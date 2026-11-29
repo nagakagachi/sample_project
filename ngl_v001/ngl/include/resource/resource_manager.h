@@ -5,6 +5,7 @@
 #include <string>
 #include <unordered_map>
 #include <functional>
+#include <type_traits>
 
 #include <thread>
 #include <mutex>
@@ -41,26 +42,9 @@ namespace gfx
 namespace res
 {
 
-	class ResourceHandleCacheMap
-	{
-	public:
-		ResourceHandleCacheMap();
-		~ResourceHandleCacheMap();
-
-		// raw handleでmap保持. Appのリクエストに返す場合は ResourceHandle化して返す.
-		std::unordered_map<std::string, detail::ResourceHolderHandle> map_;
-
-		std::mutex	mutex_;
-	};
-
-	// Resource管理.
-	//	読み込み等.
-	//	内部でResourceCacheを持ち参照も保持するため, 外部の参照が無くなったResourceもCacheの参照で破棄されない点に注意.
-	//	外部から明示的にCacheからの破棄を要求する仕組みもほしい.
+	// メッシュとテクスチャの未使用分を、CPUとGPUの予算内で保持する。
 	class ResourceManager : public ngl::Singleton<ResourceManager>
 	{
-		friend class ResourceDeleter;
-
 	private:
 		// ----------------------------------------------------------------------------------------------------------------------------
 		// タイプ毎のロード実装.
@@ -81,6 +65,25 @@ namespace res
 
 		// Cacheされたリソースをすべて解放. ただし外部で参照が残っている場合はその参照が消えるまでは実体は破棄されない.
 		void ReleaseCacheAll();
+
+		struct CacheBytes
+		{
+			u64 cpu = 0;
+			u64 gpu = 0;
+		};
+		struct CacheStats
+		{
+			CacheBytes in_use;
+			CacheBytes idle;
+			u64 hits = 0;
+			u64 evictions = 0;
+			u64 idle_count = 0;
+		};
+		static constexpr int k_default_cpu_cache_mib = 256;
+		static constexpr int k_default_gpu_cache_mib = 512;
+
+		// 描画スレッドとの同期後に、キャッシュだけが保持するエントリを回収する。
+		CacheStats TrimCache(CacheBytes idle_budget);
 	public:
 		// Load.
 		// RES_TYPE は ngl::res::Resource 継承クラス.
@@ -94,30 +97,27 @@ namespace res
 		void CopyImageDataToUploadIntermediateBuffer(u8* p_buffer_memory, const rhi::TextureSubresourceLayoutInfo* p_subresource_layout_array, const rhi::TextureUploadSubresourceInfo* p_subresource_data_array, u32 num_subresource_data) const;
 		
 	private:
-		void OnDestroyResource(Resource* p_res);
-
-		void Register(detail::ResourceHolderHandle& raw_handle);
-		void Unregister(Resource* p_res);
-
-		detail::ResourceHolderHandle FindHandle(const char* res_typename, const char* filename);
-
-	private:
-		ResourceHandleCacheMap* GetOrCreateTypedCacheMap(const char* res_typename);
-
-		std::unordered_map<std::string, ResourceHandleCacheMap*>	res_type_map_;
-
-		// タイプ別Map自体へのアクセスMutex. 全体破棄と個別破棄で部分的に再帰するためrecursive_mutexを使用.
-		std::recursive_mutex	res_map_mutex_;
-
-		// TextureUploadIntermediateBufferのMutex.
-		std::mutex	res_upload_buffer_mutex_;
-	private:
-		class ResourceDeleter : public res::IResourceDeleter
+		struct CacheEntry
 		{
-		public:
-			void operator()(Resource* p_res);
+			detail::ResourceHolderHandle handle;
+			CacheBytes bytes;
+			u64 last_use = 0;
+			bool budgeted = false;
 		};
-		ResourceDeleter deleter_instance_ = {};
+		using TypedCache = std::unordered_map<std::string, CacheEntry>;
+		detail::ResourceHolderHandle FindHandle(const char* res_typename, const char* filename);
+		detail::ResourceHolderHandle Register(const detail::ResourceHolderHandle& handle,
+			CacheBytes bytes, bool budgeted);
+
+		static CacheBytes MeasureCacheBytes(const gfx::ResMeshData& mesh);
+		static CacheBytes MeasureCacheBytes(const gfx::ResTexture& texture);
+
+		std::unordered_map<std::string, TypedCache> res_type_map_;
+		std::mutex res_map_mutex_;
+		u64 cache_clock_ = 0;
+		u64 cache_hits_ = 0;
+		u64 cache_evictions_ = 0;
+		std::mutex res_upload_buffer_mutex_;
 	};
 
 
@@ -150,24 +150,14 @@ namespace res
 		}
 
 		// Handle生成.
-		auto handle = ResourceHandle(p_res, &deleter_instance_);
-		// 内部管理用RawHandle取得. handleの内部参照カウンタ共有.
-		auto raw_handle = ResourcePrivateAccess::GetRawHandle(handle);
-		// データベースに登録.
-		Register(raw_handle);
+		auto handle = ResourceHandle(p_res);
+		constexpr bool budgeted = std::is_same_v<RES_TYPE, gfx::ResMeshData> || std::is_same_v<RES_TYPE, gfx::ResTexture>;
+		CacheBytes bytes{};
+		if constexpr (budgeted)
+			bytes = MeasureCacheBytes(*p_res);
 
-		if (p_res->IsNeedRenderThreadInitialize())
-		{
-			// RenderThreadでの初期化処理を汎用RenderComamndで登録. ハンドル参照を値キャプチャしてカウント保証.
-			fwk::PushCommonRenderCommand([raw_handle](fwk::CommonRenderCommandArgRef arg)
-			{
-				auto device = arg.command_list->GetDevice();
-				raw_handle->p_res_->RenderThreadInitialize(device, arg.command_list);
-			});
-		}
-
-		// 新規ハンドルを生成して返す.
-		return handle;
+		auto registered = Register(ResourcePrivateAccess::GetRawHandle(handle), bytes, budgeted);
+		return ResourceHandle<RES_TYPE>(registered);
 	}
 	
 }

@@ -210,6 +210,7 @@ namespace ngl
 				return false;
 			}
 
+			owned_allocation_bytes_ = p_device->GetD3D12Device()->GetResourceAllocationInfo(0, 1, &resource_desc).SizeInBytes;
 			NGL_RHI_SET_DEBUG_NAME(resource_.Get(), debug_name);
 
 			return true;
@@ -418,6 +419,7 @@ namespace ngl
 				return false;
 			}
 
+			owned_allocation_bytes_ = p_device->GetD3D12Device()->GetResourceAllocationInfo(0, 1, &resource_desc).SizeInBytes;
 			NGL_RHI_SET_DEBUG_NAME(resource_.Get(), debug_name);
 
 			return true;

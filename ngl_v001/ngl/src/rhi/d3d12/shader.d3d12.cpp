@@ -1093,9 +1093,7 @@ namespace rhi
 			root_signature_desc.pParameters = rootParameters.data();
 		}
 
-		helper::SerializeAndCreateRootSignature(p_device, root_signature_desc, root_signature_);
-
-		return true;
+		return helper::SerializeAndCreateRootSignature(p_device, root_signature_desc, root_signature_);
 	}
 	void PipelineResourceViewLayoutDep::Finalize()
 	{
@@ -1444,12 +1442,10 @@ namespace rhi
 					PsoSignatureCacheBin::Elem new_elem;
 					new_elem.actual_key_ = sig_desc;
 					new_elem.p_sig_.reset(new PipelineResourceViewLayoutDep());
+					if(!new_elem.p_sig_->Initialize(p_device, sig_desc))
 					{
-						if(!new_elem.p_sig_->Initialize(p_device, sig_desc))
-						{
-							std::cout << "[ERROR] PipelineResourceViewLayoutDep Init" << std::endl;
-							assert(false);
-						}
+						std::cout << "[ERROR] PipelineResourceViewLayoutDep Init" << std::endl;
+						return {};
 					}
 
 					find_index = static_cast<int>(sig_bin->list_.size());
@@ -1498,10 +1494,12 @@ namespace rhi
 					find_index = static_cast<int>(cache_bin->list_.size());
 					GraphicsPsoCacheBin::Elem new_elem;
 					new_elem.actual_key_ = pso_desc;
-					if (FAILED(p_device->GetD3D12Device()->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&new_elem.pso_))))
+					const auto hr = p_device->GetD3D12Device()->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&new_elem.pso_));
+					if (FAILED(hr))
 					{
-						std::cout << "[ERROR] CreateGraphicsPipelineState" << std::endl;
-						assert(false);
+						std::cerr << "[ERROR] CreateGraphicsPipelineState HRESULT=0x" << std::hex
+							<< static_cast<uint32_t>(hr) << std::dec << std::endl;
+						return {};
 					}
 					find_index = static_cast<int>(cache_bin->list_.size());
 					cache_bin->list_.push_back(new_elem);
@@ -1814,12 +1812,14 @@ namespace rhi
 			
 			// Cacheを効かせるためにRootSigもCache.
 			view_layout_ = RhiPipelineStateCache::Instance().Cache(p_device, root_signature_desc);
+			if (!view_layout_ || !view_layout_->GetD3D12RootSignature())
+				return false;
 			pso_desc.pRootSignature = view_layout_->GetD3D12RootSignature();
 		}
 		// PsoもCache.
 		pso_ = RhiPipelineStateCache::Instance().Cache(p_device, pso_desc);
 
-		return true;
+		return pso_.Get() != nullptr;
 	}
 	void GraphicsPipelineStateDep::Finalize()
 	{
@@ -1870,11 +1870,16 @@ namespace rhi
 
 			// Cacheを効かせるためにRootSigもCache.
 			view_layout_ = RhiPipelineStateCache::Instance().Cache(p_device, root_signature_desc);
+			if (!view_layout_ || !view_layout_->GetD3D12RootSignature())
+				return false;
 			pso_desc.pRootSignature = view_layout_->GetD3D12RootSignature();
 		}
 		// PsoもCache.
 		pso_ = RhiPipelineStateCache::Instance().Cache(p_device, pso_desc);
 		
+		if (!pso_.Get())
+			return false;
+
 		// ComputeのThreadGroupSize情報.
 		{
 			ShaderReflectionDep shader_ref;
@@ -2053,7 +2058,6 @@ namespace rhi
 			pso.Reset(new GraphicsPipelineStateDep());
 			if (!pso->Initialize(p_device, desc))
 			{
-				assert(false);
 				return {};
 			}
 			return pso;
@@ -2080,7 +2084,6 @@ namespace rhi
 		entry.pso.Reset(new GraphicsPipelineStateDep());
 		if (!entry.pso->Initialize(p_device, desc))
 		{
-			assert(false);
 			return {};
 		}
 		graphics_lru_.push_front(entry);

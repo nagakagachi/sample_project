@@ -134,6 +134,7 @@ namespace ngl::test
         // デバッグ用設定.
         bool debug_multithread_render_pass       = true;
         bool debug_multithread_cascade_shadow    = true;
+        bool debugview_mesh_wireframe = false;
         bool debugview_halfdot_gray              = false;
         bool debugview_enable_feedback_blur_test = false;
         bool debugview_subview_result            = false;

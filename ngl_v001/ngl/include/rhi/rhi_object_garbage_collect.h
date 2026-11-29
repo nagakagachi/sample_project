@@ -60,9 +60,11 @@ namespace rhi
 
 		// 新規破棄オブジェクトのPush.
 		void Enqueue(IRhiObject* p_obj);
+		u64 GetPendingAllocationBytes() const { return pending_allocation_bytes_.load(std::memory_order_relaxed); }
 
 	private:
 		std::atomic_int	flip_index_ = 0;
+		std::atomic<u64> pending_allocation_bytes_ = 0;
 
 		std::array<RhiObjectGabageCollectStack, 3>	frame_stack_;
 	};

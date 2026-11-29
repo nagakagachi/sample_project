@@ -1,6 +1,8 @@
 ﻿
 #include "resource/resource_manager.h"
 
+#include <algorithm>
+
 /*
 #include "gfx/resource/mesh_loader_assimp.h"
 #include "gfx/resource/texture_loader_directxtex.h"
@@ -11,155 +13,189 @@ namespace ngl
 namespace res
 {
 
-	ResourceHandleCacheMap::ResourceHandleCacheMap()
-	{
-	}
-	ResourceHandleCacheMap::~ResourceHandleCacheMap()
-	{
-		//std::cout << "~ResourceMap()" << std::endl;
-	}
-
-
-
-	void ResourceManager::ResourceDeleter::operator()(Resource* p_res)
-	{
-		ResourceManager::Instance().OnDestroyResource(p_res);
-	}
-
-
-	ResourceManager::ResourceManager()
-	{
-	}
+	ResourceManager::ResourceManager() = default;
 
 	ResourceManager::~ResourceManager()
 	{
 		ReleaseCacheAll();
 	}
 
-	// 全て破棄.
 	void ResourceManager::ReleaseCacheAll()
 	{
-		auto lock = std::lock_guard(res_map_mutex_);
-
-		for (; res_type_map_.begin() != res_type_map_.end();)
+		decltype(res_type_map_) released;
 		{
-			auto* m = &*res_type_map_.begin();
-
-			for (auto ri = m->second->map_.begin(); ri != m->second->map_.end();)
+			const auto lock = std::lock_guard(res_map_mutex_);
+			released.swap(res_type_map_);
+		}
+		for (const auto& [type, cache] : released)
+		{
+			for (const auto& [filename, entry] : cache)
 			{
-				auto tmpi = ri;
-				++ri;
-
-				const auto ref_count = tmpi->second.use_count();
-				auto* p_res = tmpi->second.get();
-				if (1 < ref_count)
-				{
-					// 参照カウントがManager管理分の1より大きい場合は警告.
-					std::cout << "[~ResourceManager] Undestroyed resources: " << p_res->p_res_->GetFileName() << " (" << ref_count << ") " << std::endl;
-				}
-
-				// NOTE.  map_.clear() だと内部で参照が消えた要素が自信をMapから除去するためclear内でのイテレータが無効になってしまうため一つずつ消す.
-				m->second->map_.erase(tmpi);
+				if (const auto references = entry.handle.use_count(); references > 1)
+					std::cout << "[~ResourceManager] Undestroyed resources: " << filename << " (" << references << ")" << std::endl;
 			}
-
-			// Type別Map自体破棄.
-			delete m->second;
-
-			// 除去.
-			res_type_map_.erase(res_type_map_.begin());
 		}
 	}
 
-	// リソース破棄. 参照カウンタが完全にゼロになった場合.
-	void ResourceManager::OnDestroyResource(Resource* p_res)
-	{
-		// データベースから除去.
-		Unregister(p_res);
-
-		// 完全に破棄. 保持している描画リソースの安全性のために破棄キューに積んでNフレーム後に完全破棄するなども可能.
-		delete p_res;
-	}
-	
-	// Thread Safe.
 	detail::ResourceHolderHandle ResourceManager::FindHandle(const char* res_typename, const char* filename)
 	{
-		ResourceHandleCacheMap* res_map = GetOrCreateTypedCacheMap(res_typename);
-
-		// 対象タイプのみMutexLockで操作.
-		auto lock = std::lock_guard(res_map->mutex_);
-		if (res_map->map_.end() == res_map->map_.find(filename))
-		{
+		const auto lock = std::lock_guard(res_map_mutex_);
+		const auto type = res_type_map_.find(res_typename);
+		if (type == res_type_map_.end())
 			return {};
+		const auto entry = type->second.find(filename);
+		if (entry == type->second.end())
+			return {};
+		if (entry->second.budgeted)
+		{
+			entry->second.last_use = ++cache_clock_;
+			++cache_hits_;
 		}
-
-		return res_map->map_[filename];
+		return entry->second.handle;
 	}
 
-
-	// Thread Safe.
-	void ResourceManager::Register(detail::ResourceHolderHandle& raw_handle)
+	detail::ResourceHolderHandle ResourceManager::Register(const detail::ResourceHolderHandle& handle,
+		CacheBytes bytes, bool budgeted)
 	{
-		ResourceHandleCacheMap* res_map = GetOrCreateTypedCacheMap(raw_handle->p_res_->GetResourceTypeName());
-
-#if 1
-		// 対象タイプのみMutexLockで操作.
-		auto lock = std::lock_guard(res_map->mutex_);
+		const auto lock = std::lock_guard(res_map_mutex_);
+		auto* resource = handle->p_res_;
+		auto& cache = res_type_map_[resource->GetResourceTypeName()];
+		const auto entry = cache.find(resource->GetFileName());
+		if (entry != cache.end())
 		{
-			// 登録処理.
-			// すでに同名登録されている場合は参照カウント減少し, ゼロになったらOnDestroyResourceのフローに入る.
-			res_map->map_[raw_handle->p_res_->GetFileName()] = raw_handle;
-		}
-#endif	
-	}
-	// Thread Safe.
-	void ResourceManager::Unregister(Resource* p_res)
-	{
-		ResourceHandleCacheMap* res_map = GetOrCreateTypedCacheMap(p_res->GetResourceTypeName());
-
-#if 1
-		// 対象タイプのみMutexLockで操作.
-		auto lock = std::lock_guard(res_map->mutex_);
-		{
-			const auto* filename = p_res->GetFileName();
-			if (res_map->map_.end() == res_map->map_.find(filename))
+			if (entry->second.budgeted)
 			{
-				// 存在しないキー.
-				return;
+				entry->second.last_use = ++cache_clock_;
+				++cache_hits_;
+			}
+			return entry->second.handle;
+		}
+
+		// 別スレッドから取得可能になる前に、転送を登録してハンドルを保持する。
+		if (resource->IsNeedRenderThreadInitialize())
+		{
+			fwk::PushCommonRenderCommand([handle](fwk::CommonRenderCommandArgRef arg)
+			{
+				handle->p_res_->RenderThreadInitialize(arg.command_list->GetDevice(), arg.command_list);
+			});
+		}
+		cache.emplace(resource->GetFileName(), CacheEntry{handle, bytes, ++cache_clock_, budgeted});
+		return handle;
+	}
+
+	ResourceManager::CacheStats ResourceManager::TrimCache(CacheBytes idle_budget)
+	{
+		CacheStats stats{};
+		std::vector<detail::ResourceHolderHandle> released;
+		{
+			const auto lock = std::lock_guard(res_map_mutex_);
+			struct IdleEntry
+			{
+				TypedCache* cache;
+				TypedCache::iterator entry;
+			};
+			std::vector<IdleEntry> idle_entries;
+			for (auto& [type, cache] : res_type_map_)
+			{
+				for (auto entry = cache.begin(); entry != cache.end(); ++entry)
+				{
+					auto& resource = entry->second;
+					if (!resource.budgeted)
+						continue;
+					if (resource.handle.use_count() > 1)
+					{
+						resource.last_use = ++cache_clock_;
+						stats.in_use.cpu += resource.bytes.cpu;
+						stats.in_use.gpu += resource.bytes.gpu;
+					}
+					else
+					{
+						stats.idle.cpu += resource.bytes.cpu;
+						stats.idle.gpu += resource.bytes.gpu;
+						idle_entries.push_back({&cache, entry});
+						++stats.idle_count;
+					}
+				}
 			}
 
-			// 登録解除はポインタが一致するかチェック. 同名リソースに別実体が登録されて参照カウントがゼロになるパターンがあるため.
-			if (res_map->map_[filename]->p_res_ == p_res)
+			const auto evict = [&](const IdleEntry& idle)
 			{
-				// ハンドルをデータベースから解放.
-				// ここで参照カウントがゼロになった場合は ResourceDeleter経由でOnDestroyResourceが呼ばれ, 再度Unregisterが呼ばれるがすでにMapにはないので素通りする.
-				res_map->map_.erase(filename);
+				auto& resource = idle.entry->second;
+				stats.idle.cpu -= resource.bytes.cpu;
+				stats.idle.gpu -= resource.bytes.gpu;
+				released.push_back(std::move(resource.handle));
+				idle.cache->erase(idle.entry);
+				++cache_evictions_;
+				--stats.idle_count;
+			};
+			// 単体で予算を超えるものを先に外し、小さいキャッシュまで失うのを防ぐ。
+			std::erase_if(idle_entries, [&](const IdleEntry& idle)
+			{
+				const auto bytes = idle.entry->second.bytes;
+				if (bytes.cpu <= idle_budget.cpu && bytes.gpu <= idle_budget.gpu)
+					return false;
+				evict(idle);
+				return true;
+			});
+
+			if (stats.idle.cpu > idle_budget.cpu || stats.idle.gpu > idle_budget.gpu)
+			{
+				std::sort(idle_entries.begin(), idle_entries.end(), [](const auto& a, const auto& b)
+				{
+					return a.entry->second.last_use < b.entry->second.last_use;
+				});
+				for (const auto& idle : idle_entries)
+				{
+					if (stats.idle.cpu <= idle_budget.cpu && stats.idle.gpu <= idle_budget.gpu)
+						break;
+					evict(idle);
+				}
 			}
+			stats.hits = cache_hits_;
+			stats.evictions = cache_evictions_;
 		}
-#endif
+		// 最後のリソース参照はロックの外で解放し、GPU側の破棄はRHIに任せる。
+		return stats;
 	}
 
-	// Thread Safe.
-	ResourceHandleCacheMap* ResourceManager::GetOrCreateTypedCacheMap(const char* res_typename)
+	ResourceManager::CacheBytes ResourceManager::MeasureCacheBytes(const gfx::ResMeshData& mesh)
 	{
-		ResourceHandleCacheMap* res_map = nullptr;
+		const auto& data = mesh.data_;
+		CacheBytes size{
+			sizeof(mesh) + data.raw_data_mem_.capacity() +
+				data.shape_layout_array_.capacity() * sizeof(gfx::MeshShapeLayout) +
+				data.shape_array_.capacity() * sizeof(gfx::MeshShapePart) +
+				mesh.material_data_array_.capacity() * sizeof(gfx::SurfaceMaterialInfo) +
+				mesh.shape_material_index_array_.capacity() * sizeof(int),
+			0
+		};
+		const auto add_buffer = [&](const gfx::MeshShapeGeomBufferBase& stream)
 		{
-			// Lock.
-			auto lock = std::lock_guard(res_map_mutex_);
-
-			if (res_type_map_.end() == res_type_map_.find(res_typename))
-			{
-				// タイプ用の要素を追加.
-				auto new_map = new ResourceHandleCacheMap();
-				// 必要な要素追加.
-				res_type_map_[res_typename] = new_map;
-			}
-			assert(res_type_map_.end() != res_type_map_.find(res_typename));
-
-			res_map = res_type_map_[res_typename];
+			if (stream.rhi_buffer_.IsValid())
+				size.gpu += stream.rhi_buffer_->GetOwnedAllocationBytes();
+		};
+		for (const auto& shape : data.shape_array_)
+		{
+			add_buffer(shape.position_);
+			add_buffer(shape.normal_);
+			add_buffer(shape.tangent_);
+			add_buffer(shape.binormal_);
+			add_buffer(shape.index_);
+			size.cpu += shape.color_.capacity() * sizeof(gfx::MeshShapeVertexData<gfx::VertexColor>) +
+				shape.texcoord_.capacity() * sizeof(gfx::MeshShapeVertexData<math::Vec2>);
+			for (const auto& color : shape.color_)
+				add_buffer(color);
+			for (const auto& uv : shape.texcoord_)
+				add_buffer(uv);
 		}
-		return res_map;
+		return size;
 	}
 
+	ResourceManager::CacheBytes ResourceManager::MeasureCacheBytes(const gfx::ResTexture& texture)
+	{
+		// 転送用のピクセルデータは転送コマンド記録後に解放される。
+		return {sizeof(texture), texture.ref_texture_.IsValid() ? texture.ref_texture_->GetOwnedAllocationBytes() : 0};
+	}
 
 	// TextureUploadBufferテスト.
 	void ResourceManager::AllocTextureUploadIntermediateBufferMemory(rhi::RefBufferDep& ref_buffer, u8*& p_buffer_memory, u64 require_byte_size, rhi::DeviceDep* p_device)

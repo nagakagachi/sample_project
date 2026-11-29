@@ -13,10 +13,12 @@
 #include <memory>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "boot/boot_application.h"
@@ -56,6 +58,8 @@
 
 // imguiのシステム処理Wrapper.
 #include "imgui/imgui_interface.h"
+#include "model_instance_debug.h"
+#include "resource_cache_debug.h"
 
 // レイトレデモ機能の有効化
 #define NGL_TEST_RAYTRACING_ENABLE 0
@@ -64,6 +68,7 @@
 
 // ImGui.
 static bool dbgw_test_window_enable = true;
+static bool dbgw_show_memory_profiler_window = false;
 
 // デバッグ描画.
 static bool dbgw_enable_feedback_blur_test = true;
@@ -90,6 +95,10 @@ static bool dbgw_enable_instant_rdv_main_view_injection_pass = true;
 static bool dbgw_enable_instant_rdv_main_view_removal_pass = true;
 static bool dbgw_enable_instant_rdv_shadow_view_injection_pass = true;
 static bool dbgw_enable_instant_rdv_shadow_view_removal_pass = true;
+static bool dbgw_mesh_wireframe = false;
+static int dbgw_resource_cache_cpu_mib = ngl::res::ResourceManager::k_default_cpu_cache_mib;
+static int dbgw_resource_cache_gpu_mib = ngl::res::ResourceManager::k_default_gpu_cache_mib;
+static ngl::res::ResourceManager::CacheStats dbgw_resource_cache_stats;
 static bool dbgw_material_debug_emissive_enable = false;
 static float dbgw_material_debug_emissive_intensity = 1.0f;
 static ngl::math::Vec3 dbgw_material_debug_emissive_mask_albedo_color = ngl::math::Vec3(1.0f, 0.0f, 0.0f);
@@ -213,7 +222,6 @@ struct SceneCliOptions
     float model_scale = NGL_SAMPLE_APP_DEFAULT_SCENE_SCALE;
 };
 static SceneCliOptions g_scene_cli = {};
-
 // SwTessellation.
 static float sw_tess_important_point_offset_in_view  = 7.0;
 static int sw_tess_fixed_subdivision_level           = -1;     // -1で無効、0以上で固定分割レベルを指定
@@ -258,6 +266,9 @@ public:
 private:
     // AppのMainThread処理.
     bool ExecuteApp();
+    void DrawModelInstances();
+    void SyncModelInstances();
+    void AddModelInstance(const std::shared_ptr<ngl::gfx::scene::SceneMesh>& mesh, int animation_index = -1, bool restorable = true);
     // ベンチマーク実行設定をCLI引数から反映.
     void ConfigureBenchmarkFromCli();
     // 最新フレームのGPUマーカー統計を1サンプル収集.
@@ -277,6 +288,7 @@ private:
         ngl::math::Mat33 prev_camera_pose = ngl::math::Mat33::Identity();
 
         ngl::gfx::SceneRepresentation frame_scene{};
+        bool debugview_mesh_wireframe = false;
         ngl::math::Vec3 dlight_dir{};
 
         // any.
@@ -307,10 +319,32 @@ private:
     ngl::math::Mat33 prev_camera_pose_ = ngl::math::Mat33::Identity();
     PlayerController player_controller{};
 
-    // GfxSceneMesh版
-    std::vector<std::shared_ptr<ngl::gfx::scene::SceneMesh>> mesh_entity_array_;
-    std::vector<ngl::gfx::scene::SceneMesh*> test_move_mesh_entity_array_;
-
+    struct ModelInstance
+    {
+        ngl::u64 id = 0;
+        std::shared_ptr<ngl::gfx::scene::SceneMesh> mesh;
+        ngl::math::Vec3 pivot{0.0f};
+        int animation_index = -1;
+        bool restorable = true;
+    };
+    struct ModelPlacement
+    {
+        std::string path;
+        std::optional<ngl::math::Mat34> transform;
+        ngl::math::Vec3 pivot{0.0f};
+        int animation_index = -1;
+    };
+    std::vector<ModelInstance> model_instances_;
+    ngl::u64 next_model_id_ = 1;
+    ngl::u64 selected_model_id_ = 0;
+    ngl::u64 pending_model_delete_ = 0;
+    std::optional<std::pair<ngl::u64, ngl::math::Mat34>> pending_model_transform_;
+    std::optional<ModelPlacement> pending_model_placement_;
+    std::optional<ModelPlacement> last_deleted_model_;
+    bool show_model_instances_ = false;
+    std::string model_instance_status_;
+    ngl::sample::ModelGizmo model_gizmo_;
+    ngl::sample::ResourceCacheHistory resource_cache_history_;
     // SwTessellationMesh管理用
     std::vector<ngl::render::app::SwTessellationMesh*> sw_tessellation_mesh_array_;
 
@@ -569,7 +603,7 @@ AppGame::~AppGame()
         instant_rdv_.Finalize();
 
         // リソース参照クリア.
-        mesh_entity_array_.clear();
+        model_instances_.clear();
         sw_tessellation_mesh_array_.clear();
 
         // Material Shader Manager.
@@ -630,7 +664,7 @@ bool AppGame::Initialize()
                 // DirectionalShadow Pass用Pso生成器.
                 ngl::gfx::MaterialShaderManager::Instance().RegisterPassPsoCreator<ngl::gfx::MaterialPassPsoCreator_d_shadow>();
 
-                // TODO other pass.
+                ngl::gfx::MaterialShaderManager::Instance().RegisterPassPsoCreator<ngl::gfx::MaterialPassPsoCreator_wireframe>();
             }
 
             // Material Shader Psoセットアップ.
@@ -776,14 +810,19 @@ bool AppGame::Initialize()
             {
                 // メイン背景.
                 auto mc = std::make_shared<ngl::gfx::scene::SceneMesh>();
-                mesh_entity_array_.push_back(mc);
 
                 ngl::gfx::ResMeshData::LoadDesc loaddesc{};
-                mc->Initialize(&device, &gfx_scene_, ResourceMan.LoadResource<ngl::gfx::ResMeshData>(&device, mesh_target_scene, &loaddesc));
+                auto scene_mesh = ResourceMan.LoadResource<ngl::gfx::ResMeshData>(&device, mesh_target_scene, &loaddesc);
+                if (!scene_mesh.IsValid() || !mc->Initialize(&device, &gfx_scene_, scene_mesh))
+                {
+                    std::cout << "[ERROR] Failed to initialize scene mesh: " << mesh_target_scene << std::endl;
+                    return false;
+                }
                 // スケール設定.
                 ngl::math::Mat34 tr = ngl::math::Mat34::Identity();
                 tr.SetDiagonal(ngl::math::Vec3(target_scene_base_scale));
                 mc->SetTransform(tr);
+                AddModelInstance(mc);
             }
 
             // その他モデル.
@@ -791,7 +830,6 @@ bool AppGame::Initialize()
             {
                 // クモ
                 auto mc = std::make_shared<ngl::gfx::scene::SceneMesh>();
-                mesh_entity_array_.push_back(mc);
                 ngl::gfx::ResMeshData::LoadDesc loaddesc{};
                 mc->Initialize(&device, &gfx_scene_, ResourceMan.LoadResource<ngl::gfx::ResMeshData>(&device, mesh_file_spider, &loaddesc));
 
@@ -801,13 +839,13 @@ bool AppGame::Initialize()
                 tr.SetColumn3(ngl::math::Vec3(-10.0f, 15.0f, 4.0f));
 
                 mc->SetTransform(ngl::math::Mat34(tr));
+                AddModelInstance(mc);
             }
 
             if (0)
             {
                 // ウサギ
                 auto mc = std::make_shared<ngl::gfx::scene::SceneMesh>();
-                mesh_entity_array_.push_back(mc);
                 ngl::gfx::ResMeshData::LoadDesc loaddesc{};
                 mc->Initialize(&device, &gfx_scene_, ResourceMan.LoadResource<ngl::gfx::ResMeshData>(&device, mesh_file_stanford_bunny, &loaddesc));
 
@@ -817,12 +855,12 @@ bool AppGame::Initialize()
                 tr.SetColumn3(ngl::math::Vec4(0.0f, 12.0f, 0.0f, 1.0f));
 
                 mc->SetTransform(ngl::math::Mat34(tr));
+                AddModelInstance(mc);
             }
             if (0)
             {
                 // ウサギ
                 auto mc = std::make_shared<ngl::gfx::scene::SceneMesh>();
-                mesh_entity_array_.push_back(mc);
                 ngl::gfx::ResMeshData::LoadDesc loaddesc{};
                 mc->Initialize(&device, &gfx_scene_, ResourceMan.LoadResource<ngl::gfx::ResMeshData>(&device, mesh_file_stanford_bunny, &loaddesc));
 
@@ -832,12 +870,12 @@ bool AppGame::Initialize()
                 tr.SetColumn3(ngl::math::Vec4(2.5f, 12.0f, 0.0f, 1.0f));
 
                 mc->SetTransform(ngl::math::Mat34(tr));
+                AddModelInstance(mc);
             }
             if (0)
             {
                 // ウサギ
                 auto mc = std::make_shared<ngl::gfx::scene::SceneMesh>();
-                mesh_entity_array_.push_back(mc);
                 ngl::gfx::ResMeshData::LoadDesc loaddesc{};
                 mc->Initialize(&device, &gfx_scene_, ResourceMan.LoadResource<ngl::gfx::ResMeshData>(&device, mesh_file_stanford_bunny, &loaddesc));
 
@@ -847,6 +885,7 @@ bool AppGame::Initialize()
                 tr.SetColumn3(ngl::math::Vec4(3.0f, 12.0f, 0.0f, 1.0f));
 
                 mc->SetTransform(ngl::math::Mat34(tr));
+                AddModelInstance(mc);
             }
 #endif
 
@@ -855,7 +894,6 @@ bool AppGame::Initialize()
             for (int i = 0; i < 10; ++i)
             {
                 auto mc = std::make_shared<ngl::gfx::scene::SceneMesh>();
-                mesh_entity_array_.push_back(mc);
                 ngl::gfx::ResMeshData::LoadDesc loaddesc{};
                 mc->Initialize(&device, &gfx_scene_, ResourceMan.LoadResource<ngl::gfx::ResMeshData>(&device, mesh_file_spider, &loaddesc));
 
@@ -877,13 +915,12 @@ bool AppGame::Initialize()
                 mc->SetTransform(ngl::math::Mat34(tr));
 
                 // 移動テスト用.
-                test_move_mesh_entity_array_.push_back(mc.get());
+                AddModelInstance(mc, i);
             }
 #else
             // テスト用に固定位置で一つだけ生成
             {
                 auto mc = std::make_shared<ngl::gfx::scene::SceneMesh>();
-                mesh_entity_array_.push_back(mc);
                 ngl::gfx::ResMeshData::LoadDesc loaddesc{};
                 mc->Initialize(&device, &gfx_scene_, ResourceMan.LoadResource<ngl::gfx::ResMeshData>(&device, mesh_file_spider, &loaddesc));
 
@@ -894,7 +931,7 @@ bool AppGame::Initialize()
                 mc->SetTransform(ngl::math::Mat34(tr));
 
                 // 移動テスト用.
-                test_move_mesh_entity_array_.push_back(mc.get());
+                AddModelInstance(mc, 0);
             }
 #endif
 
@@ -902,7 +939,6 @@ bool AppGame::Initialize()
             if (0)
             {
                 auto mc = std::make_shared<ngl::gfx::scene::SceneMesh>();
-                mesh_entity_array_.push_back(mc);
 
                 ngl::gfx::ResMeshData::LoadDesc loaddesc{};
 
@@ -910,13 +946,13 @@ bool AppGame::Initialize()
                 ngl::math::Mat44 tr = ngl::math::Mat44::Identity();
                 tr.SetColumn3(ngl::math::Vec4(-20.0f, 20.0f, 0.0f, 0.0f));
                 mc->SetTransform(ngl::math::Mat34(tr));
+                AddModelInstance(mc, -1, false);
             }
 
             // SwTessellationのテスト.
 #if NGL_TEST_SWTESSELLATION_ENABLE
             {
                 auto mc = std::make_shared<ngl::render::app::SwTessellationMesh>();
-                mesh_entity_array_.push_back(mc);
 
                 // SwTessellationMesh管理用vectorにも追加
                 sw_tessellation_mesh_array_.push_back(mc.get());
@@ -935,6 +971,7 @@ bool AppGame::Initialize()
                 tr.SetColumn3(ngl::math::Vec4(0.0f, 10.0f, 0.0f, 0.0f));
 #endif
                 mc->SetTransform(ngl::math::Mat34(tr));
+                AddModelInstance(mc, -1, false);
             }
 #endif
         }
@@ -999,6 +1036,7 @@ void AppGame::ConfigureBenchmarkFromCli()
 
     // ベンチマーク実行時はUI操作依存を外す.
     dbgw_test_window_enable = false;
+    dbgw_show_memory_profiler_window = false;
 #if NGL_ENABLE_GPU_SCOPE_PROFILER
     dbgw_show_gpu_profiler_window = false;
     dbgw_gpu_profiler_pause_updates = false;
@@ -1211,6 +1249,198 @@ void AppGame::SyncRender()
 {
     // フレームワークのRender同期タイミング処理.
     gfxfw_.SyncRender();
+    SyncModelInstances();
+
+    constexpr ngl::u64 bytes_per_mib = 1024 * 1024;
+    const ngl::res::ResourceManager::CacheBytes budget{
+        dbgw_resource_cache_cpu_mib * bytes_per_mib, dbgw_resource_cache_gpu_mib * bytes_per_mib};
+    dbgw_resource_cache_stats = ngl::res::ResourceManager::Instance().TrimCache(budget);
+    resource_cache_history_.Record(app_sec_, dbgw_resource_cache_stats, budget);
+}
+
+void AppGame::AddModelInstance(const std::shared_ptr<ngl::gfx::scene::SceneMesh>& mesh, int animation_index, bool restorable)
+{
+    model_instances_.push_back({next_model_id_++, mesh, ngl::math::Vec3(0.0f), animation_index, restorable});
+}
+
+void AppGame::DrawModelInstances()
+{
+    if (!show_model_instances_)
+    {
+        model_gizmo_.Cancel();
+        return;
+    }
+
+    ImGui::SetNextWindowSize(ImVec2(470.0f, 410.0f), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Model Instances", &show_model_instances_))
+    {
+        if (ImGui::Button("Add Model..."))
+        {
+            const auto path = ngl::sample::PickModelFile(window_.Dep().GetWindowHandle(), model_instance_status_);
+            if (!path.empty())
+            {
+                try
+                {
+                    pending_model_placement_ = ModelPlacement{path.string()};
+                }
+                catch (const std::filesystem::filesystem_error&)
+                {
+                    model_instance_status_ = "This model path cannot be represented by the asset loader.";
+                }
+            }
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!last_deleted_model_);
+        if (ImGui::Button("Restore Last Deleted") && last_deleted_model_)
+            pending_model_placement_ = last_deleted_model_;
+        ImGui::EndDisabled();
+        if (!model_instance_status_.empty())
+            ImGui::TextWrapped("%s", model_instance_status_.c_str());
+
+        if (ImGui::BeginChild("Live Instances", ImVec2(0, 170), true))
+        {
+            for (const auto& instance : model_instances_)
+            {
+                const std::filesystem::path source(instance.mesh->GetModel()->GetResMeshData()->GetFileName());
+                const auto filename = source.filename().u8string();
+                const auto id = std::to_string(instance.id);
+                ImGui::PushID(id.c_str());
+                if (ImGui::Selectable(("[" + id + "] " + reinterpret_cast<const char*>(filename.c_str())).c_str(),
+                    instance.id == selected_model_id_))
+                {
+                    selected_model_id_ = instance.id;
+                    model_gizmo_.Cancel();
+                }
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndChild();
+
+        const auto selected = std::find_if(model_instances_.begin(), model_instances_.end(),
+            [&](const ModelInstance& entry) { return entry.id == selected_model_id_; });
+        if (selected != model_instances_.end())
+        {
+            if (ImGui::Combo("Manipulator", &model_gizmo_.mode, "Move (World)\0Rotate (World)\0Scale (Local)\0"))
+                model_gizmo_.Cancel();
+            auto transform = selected->mesh->GetTransform();
+            auto position = transform.GetColumn3();
+            if (ImGui::DragFloat3("Position", position.data, 0.05f))
+            {
+                transform.SetColumn3(position);
+                pending_model_transform_.emplace(selected->id, transform);
+            }
+            ImGui::BeginDisabled(!selected->restorable);
+            if (ImGui::Button("Duplicate in Front") && selected->restorable)
+                pending_model_placement_ = ModelPlacement{selected->mesh->GetModel()->GetResMeshData()->GetFileName()};
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Delete Selected"))
+                pending_model_delete_ = selected->id;
+        }
+    }
+    ImGui::End();
+
+    const auto selected = std::find_if(model_instances_.begin(), model_instances_.end(),
+        [&](const ModelInstance& entry) { return entry.id == selected_model_id_; });
+    if (!show_model_instances_ || selected == model_instances_.end() || pending_model_delete_)
+    {
+        model_gizmo_.Cancel();
+        return;
+    }
+
+    const auto* viewport = ImGui::GetMainViewport();
+    if (viewport->Size.x <= 0 || viewport->Size.y <= 0)
+        return;
+    const auto view = ngl::math::CalcViewMatrix(camera_pos_, camera_pose_.GetColumn2(), camera_pose_.GetColumn1());
+    const auto projection = ngl::math::CalcReverseInfiniteFarPerspectiveMatrix(
+        camera_fov_y, viewport->Size.x / viewport->Size.y, 0.1f);
+    if (const auto transform = model_gizmo_.Draw(selected->mesh->GetTransform(), selected->pivot, view, projection, *viewport))
+        pending_model_transform_.emplace(selected->id, *transform);
+}
+
+void AppGame::SyncModelInstances()
+{
+    // 直前のRenderThread完了後にだけProxyを確保・破棄・更新する。
+    if (pending_model_delete_)
+    {
+        const auto selected = std::find_if(model_instances_.begin(), model_instances_.end(),
+            [&](const ModelInstance& entry) { return entry.id == pending_model_delete_; });
+        if (selected != model_instances_.end())
+        {
+            if (selected->restorable)
+            {
+                last_deleted_model_ = ModelPlacement{selected->mesh->GetModel()->GetResMeshData()->GetFileName(),
+                    selected->mesh->GetTransform(), selected->pivot, selected->animation_index};
+            }
+            std::erase_if(sw_tessellation_mesh_array_, [&](auto* mesh) { return mesh == selected->mesh.get(); });
+            model_instances_.erase(selected);
+            selected_model_id_ = 0;
+            model_gizmo_.Cancel();
+            model_instance_status_ = "Model instance deleted.";
+        }
+        pending_model_delete_ = 0;
+    }
+
+    if (pending_model_placement_)
+    {
+        const auto& placement = *pending_model_placement_;
+        auto& device = gfxfw_.device_;
+        ngl::gfx::ResMeshData::LoadDesc desc{};
+        const auto resource = ngl::res::ResourceManager::Instance().LoadResource<ngl::gfx::ResMeshData>(
+            &device, placement.path.c_str(), &desc);
+        auto mesh = std::make_shared<ngl::gfx::scene::SceneMesh>();
+        if (resource.IsValid() && mesh->Initialize(&device, &gfx_scene_, resource))
+        {
+            auto pivot = placement.pivot;
+            if (placement.transform)
+            {
+                mesh->SetTransform(*placement.transform);
+                last_deleted_model_.reset();
+            }
+            else
+            {
+                const auto* viewport = ImGui::GetMainViewport();
+                const float aspect = viewport->Size.x / std::max(viewport->Size.y, 1.0f);
+                mesh->SetTransform(ngl::sample::PlaceModelInFront(*resource, camera_pos_, camera_pose_.GetColumn2(),
+                    camera_fov_y, std::max(aspect, 0.01f), pivot));
+            }
+            AddModelInstance(mesh, placement.animation_index);
+            auto& instance = model_instances_.back();
+            instance.pivot = pivot;
+            selected_model_id_ = instance.id;
+            model_gizmo_.Cancel();
+            model_instance_status_ = "Model instance added.";
+        }
+        else
+        {
+            model_instance_status_ = "Could not add model: " + placement.path;
+        }
+        pending_model_placement_.reset();
+    }
+
+    auto& proxies = pushed_render_param_->frame_scene.mesh_proxy_id_array_;
+    proxies.reserve(model_instances_.size());
+    for (auto& instance : model_instances_)
+    {
+        auto& mesh = *instance.mesh;
+        if (pending_model_transform_ && instance.id == pending_model_transform_->first)
+        {
+            mesh.SetTransform(pending_model_transform_->second);
+            instance.animation_index = -1;
+        }
+        if (instance.animation_index >= 0)
+        {
+            const float variation = (instance.animation_index % 10) / 10.0f;
+            const float curve = std::sin(static_cast<float>(app_sec_) * 2.0f * ngl::math::k_pi_f * 0.1f * (variation + 1.0f));
+            auto transform = mesh.GetTransform();
+            auto translation = transform.GetColumn3();
+            translation.z += curve * static_cast<float>(frame_sec_) * 5.0f;
+            mesh.SetTransform(transform.SetColumn3(translation));
+        }
+        mesh.UpdateForRender();
+        proxies.push_back(mesh.GetMeshProxyId());
+    }
+    pending_model_transform_.reset();
 }
 
 // Render駆動.
@@ -1393,11 +1623,13 @@ bool AppGame::ExecuteApp()
             // メインウィンドウから専用GPUプロファイラウィンドウを開閉.
             ImGui::Checkbox("Show GPU Profiler Window", &dbgw_show_gpu_profiler_window);
 #endif
+            ImGui::Checkbox("Show Memory Profiler Window", &dbgw_show_memory_profiler_window);
         }
 
         if (ngl::imgui::PersistentCollapsingHeader("DebugWindow/DebugView", "Debug View"))
         {
             NGL_IMGUI_SCOPED_INDENT(10.0f);
+            ImGui::Checkbox("Mesh Wireframe", &dbgw_mesh_wireframe);
             ImGui::Checkbox("View GBuffer", &dbgw_view_gbuffer);
             ImGui::Checkbox("View Directional Shadow Atlas", &dbgw_view_dshadow);
             ImGui::Checkbox("View Half Dot Gray", &dbgw_view_half_dot_gray);
@@ -1420,6 +1652,37 @@ bool AppGame::ExecuteApp()
             }
             ImGui::SliderInt("Channel", &dbgw_view_general_debug_channel, 0, 10);
             ImGui::SliderFloat("Slider Rate", &dbgw_view_general_debug_rate, 0.0f, 1.0f);
+        }
+
+        if (ngl::imgui::PersistentCollapsingHeader("DebugWindow/Scene", "Scene"))
+        {
+            NGL_IMGUI_SCOPED_INDENT(10.0f);
+            ImGui::Checkbox("Model Instances", &show_model_instances_);
+        }
+
+        if (ngl::imgui::PersistentCollapsingHeader("DebugWindow/Sky", "Sky"))
+        {
+            NGL_IMGUI_SCOPED_INDENT(10.0f);
+            if (ngl::imgui::PersistentCollapsingHeader("DebugWindow/Sky/Ibl", "IBL##SkyIbl"))
+            {
+                NGL_IMGUI_SCOPED_INDENT(10.0f);
+                bool param_prevent_aliasing_mode_diffuse  = skybox_.GetParam_PreventAliasingModeDiffuse();
+                bool param_prevent_aliasing_mode_specular = skybox_.GetParam_PreventAliasingModeSpecular();
+
+                ImGui::Checkbox("prevent aliasing mode diffuse", &param_prevent_aliasing_mode_diffuse);
+                ImGui::Checkbox("prevent aliasing mode specular", &param_prevent_aliasing_mode_specular);
+
+                skybox_.SetParam_PreventAliasingModeDiffuse(param_prevent_aliasing_mode_diffuse);
+                skybox_.SetParam_PreventAliasingModeSpecular(param_prevent_aliasing_mode_specular);
+
+                if (ImGui::Button("recalculate"))
+                {
+                    skybox_.RecalculateIblTexture();
+                }
+            }
+
+            ImGui::SliderInt("sky debug mode", &dbgw_sky_debug_mode, 0, static_cast<int>(ngl::gfx::SceneRepresentation::EDebugMode::_MAX) - 1);
+            ImGui::SliderFloat("sky debug mip bias", &dbgw_sky_debug_mip_bias, 0.0f, 12.0f);
         }
 
         if (ngl::imgui::PersistentCollapsingHeader("DebugWindow/Lighting", "Lighting"))
@@ -1481,31 +1744,6 @@ bool AppGame::ExecuteApp()
             ImGui::SliderFloat("Debug Emissive Mask Tolerance", &dbgw_material_debug_emissive_mask_tolerance, 0.0f, 1.7320508f, "%.3f");
         }
 
-        if (ngl::imgui::PersistentCollapsingHeader("DebugWindow/Sky", "Sky"))
-        {
-            NGL_IMGUI_SCOPED_INDENT(10.0f);
-            if (ngl::imgui::PersistentCollapsingHeader("DebugWindow/Sky/Ibl", "IBL##SkyIbl"))
-            {
-                NGL_IMGUI_SCOPED_INDENT(10.0f);
-                bool param_prevent_aliasing_mode_diffuse  = skybox_.GetParam_PreventAliasingModeDiffuse();
-                bool param_prevent_aliasing_mode_specular = skybox_.GetParam_PreventAliasingModeSpecular();
-
-                ImGui::Checkbox("prevent aliasing mode diffuse", &param_prevent_aliasing_mode_diffuse);
-                ImGui::Checkbox("prevent aliasing mode specular", &param_prevent_aliasing_mode_specular);
-
-                skybox_.SetParam_PreventAliasingModeDiffuse(param_prevent_aliasing_mode_diffuse);
-                skybox_.SetParam_PreventAliasingModeSpecular(param_prevent_aliasing_mode_specular);
-
-                if (ImGui::Button("recalculate"))
-                {
-                    skybox_.RecalculateIblTexture();
-                }
-            }
-
-            ImGui::SliderInt("sky debug mode", &dbgw_sky_debug_mode, 0, static_cast<int>(ngl::gfx::SceneRepresentation::EDebugMode::_MAX) - 1);
-            ImGui::SliderFloat("sky debug mip bias", &dbgw_sky_debug_mip_bias, 0.0f, 12.0f);
-        }
-
         if (ngl::imgui::PersistentCollapsingHeader("DebugWindow/PassSetting", "Pass Setting"))
         {
             NGL_IMGUI_SCOPED_INDENT(10.0f);
@@ -1559,6 +1797,31 @@ bool AppGame::ExecuteApp()
         }
 
         ImGui::PopItemWidth();
+        ImGui::End();
+    }
+
+    DrawModelInstances();
+
+    if (dbgw_show_memory_profiler_window)
+    {
+        ImGui::SetNextWindowSize(ImVec2(560.0f, 390.0f), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Memory Profiler", &dbgw_show_memory_profiler_window))
+        {
+            ImGui::InputInt("Idle Asset CPU Budget (MiB)", &dbgw_resource_cache_cpu_mib);
+            ImGui::InputInt("Idle Asset GPU Budget (MiB)", &dbgw_resource_cache_gpu_mib);
+            dbgw_resource_cache_cpu_mib = std::max(0, dbgw_resource_cache_cpu_mib);
+            dbgw_resource_cache_gpu_mib = std::max(0, dbgw_resource_cache_gpu_mib);
+            constexpr double bytes_per_mib = 1024.0 * 1024.0;
+            const auto& stats = dbgw_resource_cache_stats;
+            ImGui::Text("Mesh / Texture in use: CPU %.1f MiB, GPU %.1f MiB",
+                stats.in_use.cpu / bytes_per_mib, stats.in_use.gpu / bytes_per_mib);
+            ImGui::Text("Idle cache: CPU %.1f MiB, GPU %.1f MiB (%llu entries)",
+                stats.idle.cpu / bytes_per_mib, stats.idle.gpu / bytes_per_mib, static_cast<unsigned long long>(stats.idle_count));
+            ImGui::Text("RHI pending release: %.1f MiB", gfxfw_.device_.GetPendingReleaseBytes() / bytes_per_mib);
+            ImGui::Text("Asset cache hits: %llu | Evictions: %llu",
+                static_cast<unsigned long long>(stats.hits), static_cast<unsigned long long>(stats.evictions));
+            resource_cache_history_.Draw(app_sec_);
+        }
         ImGui::End();
     }
 
@@ -1784,26 +2047,6 @@ bool AppGame::ExecuteApp()
 
     const auto dlit_dir = ngl::math::Vec3::Normalize(ngl::math::Mat33::RotAxisY(dbgw_dlit_angle_h) * ngl::math::Mat33::RotAxisX(dbgw_dlit_angle_v) * (-ngl::math::Vec3::UnitY()));
 
-    // オブジェクト移動.
-    if (true)
-    {
-        for (int i = 0; i < test_move_mesh_entity_array_.size(); ++i)
-        {
-            auto* e = test_move_mesh_entity_array_[i];
-            if (nullptr == e)
-                continue;
-
-            float move_range      = (i % 10) / 10.0f;
-            const float sin_curve = sinf((float)app_sec_ * 2.0f * ngl::math::k_pi_f * 0.1f * (move_range + 1.0f));
-
-            auto tr    = e->GetTransform();
-            auto trans = tr.GetColumn3();
-            trans.z += sin_curve * delta_sec * 5.0f;
-            tr.SetColumn3(trans);
-            e->SetTransform(tr);
-        }
-    }
-
     // CBTテッセレーションメッシュに情報設定.
     const ngl::math::Vec3 tessellation_important_point = camera_pos_ + camera_pose_.GetColumn2() * sw_tess_important_point_offset_in_view;
     for (auto* sw_tess_mesh : sw_tessellation_mesh_array_)
@@ -1830,18 +2073,6 @@ bool AppGame::ExecuteApp()
     // 描画用シーン情報.
     ngl::gfx::SceneRepresentation frame_scene;
     {
-        for (auto& e : mesh_entity_array_)
-        {
-            if (nullptr == e.get())
-                continue;
-
-            // Render更新.
-            e->UpdateForRender();
-
-            // 登録.
-            frame_scene.mesh_proxy_id_array_.push_back(e->GetMeshProxyId());
-        }
-
         // GfxScene.
         frame_scene.gfx_scene_ = &gfx_scene_;
 
@@ -1867,6 +2098,7 @@ bool AppGame::ExecuteApp()
 
         new_render_param->frame_scene = std::move(frame_scene);
         new_render_param->dlight_dir  = dlit_dir;
+        new_render_param->debugview_mesh_wireframe = dbgw_mesh_wireframe;
     }
     // RenderParam送付.
     PushRenderParam(new_render_param);
@@ -2092,6 +2324,7 @@ void AppGame::RenderApp(ngl::fwk::RtgFrameRenderSubmitCommandBuffer& out_rtg_com
             }
 
             render_frame_desc.ref_test_tex_srv      = res_texture_->ref_view_;
+            render_frame_desc.debugview_mesh_wireframe = render_param_->debugview_mesh_wireframe;
             render_frame_desc.h_prev_lit            = h_prev_light;  // MainViewはヒストリ有効.
             render_frame_desc.h_other_graph_out_tex = subview_render_frame_out.h_propagate_lit;
 

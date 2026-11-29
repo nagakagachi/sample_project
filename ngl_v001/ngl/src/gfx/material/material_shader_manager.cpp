@@ -659,6 +659,30 @@ namespace gfx
         auto* pso_cache = p_device->GetPipelineStateCache();
         return pso_cache->GetOrCreate(p_device, desc);
     }
+    rhi::RhiRef<rhi::GraphicsPipelineStateDep> MaterialPassPsoCreator_wireframe::Create(rhi::DeviceDep* p_device, const MaterialPassPsoDesc& pass_pso_desc)
+    {
+        rhi::GraphicsPipelineStateDep::Desc desc = {};
+        desc.vs = &pass_pso_desc.p_vs->data_;
+        desc.ps = &pass_pso_desc.p_ps->data_;
+        desc.num_render_targets = 1;
+        desc.render_target_formats[0] = k_color_format;
+        desc.depth_stencil_format = MaterialPassPsoCreator_depth::k_depth_format;
+        desc.depth_stencil_state.depth_enable = true;
+        desc.depth_stencil_state.depth_func = rhi::ECompFunc::GreaterEqual;
+        desc.depth_stencil_state.depth_write_enable = false;
+        desc.depth_stencil_state.stencil_enable = false;
+        desc.rasterizer_state.fill_mode = rhi::EFillMode::Wireframe;
+        // Reversed Zで同一面の線をわずかに手前に寄せる。
+        desc.rasterizer_state.depth_bias = 1;
+
+        std::array<rhi::InputElement, 16> input_elements;
+        int elem_count = 0;
+        SetupInputElementArrayDefault(input_elements, elem_count, pass_pso_desc.vs_input_layout_mask);
+        desc.input_layout.p_input_elements = input_elements.data();
+        desc.input_layout.num_elements = static_cast<u32>(elem_count);
+        return p_device->GetPipelineStateCache()->GetOrCreate(p_device, desc);
+    }
+
     // DirectionalShadow Pass用PSO生成.
     rhi::RhiRef<rhi::GraphicsPipelineStateDep> MaterialPassPsoCreator_d_shadow::Create(rhi::DeviceDep* p_device, const MaterialPassPsoDesc& pass_pso_desc)
     {   

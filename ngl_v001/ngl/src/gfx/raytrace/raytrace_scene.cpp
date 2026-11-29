@@ -1511,18 +1511,19 @@ namespace ngl
 			// Scene用にShaderTable生成.
 			assert(p_device_);
 			assert(p_rt_scene);
-			assert(p_rt_scene->GetSceneTlas());
-
 			p_rt_scene_ = p_rt_scene;
 
 			// 古いShaderTableを破棄.
 			DestroyShaderTable();
+			const auto* tlas = p_rt_scene->GetSceneTlas();
+			if (!tlas)
+				return false;
 
 			// ShaderTable生成. Local Resource等の設定.
 			if (!CreateShaderTable(shader_table_,
 				p_device_,
 				desc_alloc_interface_,
-				*p_rt_scene->GetSceneTlas(), p_rt_scene->NumHitGroupCountMax(),
+				*tlas, p_rt_scene->NumHitGroupCountMax(),
 				state_object_, ray_gen_name))
 			{
 				assert(false);
@@ -1768,97 +1769,63 @@ namespace ngl
 				return;
 			
 			// 現在SceneでのMesh情報収集.
-			std::unordered_map<const ResMeshData*, int> scene_mesh_to_id;
+			std::unordered_map<u64, uint32_t> scene_mesh_to_id;
 			std::vector<const ResMeshData*> scene_mesh_array;
-			std::vector<int> scene_inst_mesh_id_array;
+			std::vector<uint32_t> scene_inst_mesh_id_array;
 			auto* proxy_buffer = scene.gfx_scene_->GetEntityProxyBuffer<fwk::GfxSceneEntityMesh>();
 			for (auto& e : scene.mesh_proxy_id_array_)
 			{
 				auto* p_mesh = proxy_buffer->proxy_buffer_[e.GetIndex()]->model_->GetResMeshData();
-				//auto* p_mesh = e->GetMeshData();
-				if (scene_mesh_to_id.end() == scene_mesh_to_id.find(p_mesh))
-				{
-					scene_mesh_to_id[p_mesh] = (int)scene_mesh_array.size();
+				const auto [entry, inserted] = scene_mesh_to_id.try_emplace(
+					p_mesh->GetInstanceId(), static_cast<uint32_t>(scene_mesh_array.size()));
+				if (inserted)
 					scene_mesh_array.push_back(p_mesh);
-				}
 
-				scene_inst_mesh_id_array.push_back(scene_mesh_to_id[p_mesh]);
+				scene_inst_mesh_id_array.push_back(entry->second);
 			}
 
-			// BLASを必要に応じて構築.
-			std::vector<int> scene_mesh_blas_id_array;
-			for (auto& e : scene_mesh_array)
+			// 旧TLASが保持するBLASポインタを先に破棄する。GPUリソースはRHIが遅延破棄する。
+			dynamic_tlas_.reset();
+			std::erase_if(scene_mesh_blas_, [&](const auto& entry)
 			{
-				auto* p_mesh = e;
+				return !scene_mesh_to_id.contains(entry.first);
+			});
 
-				// BLASが存在しない場合.
-				if (mesh_to_blas_id_.end() == mesh_to_blas_id_.find(p_mesh))
-				{
-					// 空きスロット.
-					auto find_pos = std::find_if(dynamic_scene_blas_array_.begin(), dynamic_scene_blas_array_.end(), [](const auto& e) {return nullptr == e.get(); });
-					int empty_index = -1;
-					if (dynamic_scene_blas_array_.end() != find_pos)
-					{
-						empty_index = (int)std::distance(dynamic_scene_blas_array_.begin(), find_pos);
-					}
-					else
-					{
-						empty_index = (int)dynamic_scene_blas_array_.size();
-						dynamic_scene_blas_array_.push_back({});
-					}
+			if (scene_mesh_array.empty())
+				return;
 
-					// New Blas.
-					auto new_blas = new RtBlas();
-					// データベース登録.
-					dynamic_scene_blas_array_[empty_index].reset(new_blas);
-					// Map登録.
-					mesh_to_blas_id_[p_mesh] = empty_index;
-
-
-					// BLAS Setup.
-					const auto& p_data = p_mesh->data_;
-					std::vector<RtBlasGeometryDesc> blas_geom_desc_arrray = {};
-					blas_geom_desc_arrray.reserve(p_data.shape_array_.size());
-
-					for (uint32_t gi = 0; gi < p_data.shape_array_.size(); ++gi)
-					{
-						blas_geom_desc_arrray.push_back({});
-						auto& geom_desc = blas_geom_desc_arrray[blas_geom_desc_arrray.size() - 1];
-						geom_desc.mesh_data = &p_data.shape_array_[gi];
-					}
-
-					// Setup.
-					new_blas->Setup(p_device, blas_geom_desc_arrray);
-				}
-
-				scene_mesh_blas_id_array.push_back(mesh_to_blas_id_[p_mesh]);
-			}
-
-			// TODO. 一定期間参照されなかったBLASの破棄をする.
-
-			// 
-
-
-			// TLAS Setup.
 			std::vector<RtBlas*> scene_blas_array;
-			std::vector<math::Mat34> scene_inst_transform_array;
-			std::vector<uint32_t> scene_inst_blas_id_array;
-			for (auto e : scene_mesh_blas_id_array)
+			scene_blas_array.reserve(scene_mesh_array.size());
+			for (const auto* mesh : scene_mesh_array)
 			{
-				scene_blas_array.push_back(dynamic_scene_blas_array_[e].get());
+				auto& blas = scene_mesh_blas_[mesh->GetInstanceId()];
+				if (!blas)
+				{
+					blas = std::make_shared<RtBlas>();
+					std::vector<RtBlasGeometryDesc> geometries;
+					geometries.reserve(mesh->data_.shape_array_.size());
+					for (const auto& shape : mesh->data_.shape_array_)
+					{
+						auto& geometry = geometries.emplace_back();
+						geometry.mesh_data = &shape;
+					}
+					blas->Setup(p_device, geometries);
+				}
+				scene_blas_array.push_back(blas.get());
 			}
+
+			std::vector<math::Mat34> scene_inst_transform_array;
+			scene_inst_transform_array.reserve(scene.mesh_proxy_id_array_.size());
 			for (auto i = 0; i < scene.mesh_proxy_id_array_.size(); ++i)
 			{
 				auto* proxy = proxy_buffer->proxy_buffer_[scene.mesh_proxy_id_array_[i].GetIndex()];
 				scene_inst_transform_array.push_back(proxy->transform_);
-				
-				scene_inst_blas_id_array.push_back(scene_inst_mesh_id_array[i]);
 			}
 
 			// 新規TLAS. DynamicTlasSet内部のRHIオブジェクトは全てRhiRef管理で安全に遅延破棄されるはず.
 			dynamic_tlas_.reset(new RtTlas());
 			// TLAS Setup.
-			if (!dynamic_tlas_->Setup(p_device, scene_blas_array, scene_inst_blas_id_array, scene_inst_transform_array, hitgroup_count_max_))
+			if (!dynamic_tlas_->Setup(p_device, scene_blas_array, scene_inst_mesh_id_array, scene_inst_transform_array, hitgroup_count_max_))
 			{
 				assert(false);
 			}
@@ -1878,11 +1845,11 @@ namespace ngl
 				UpdateRtScene(p_device, scene);
 				
 				// BLASのビルドが必要なものをビルド.
-				for (auto& e : dynamic_scene_blas_array_)
+				for (auto& [id, blas] : scene_mesh_blas_)
 				{
-					if (e.get() && e->IsSetuped() && !e->IsBuilt())
+					if (blas->IsSetuped() && !blas->IsBuilt())
 					{
-						e->Build(p_device, p_command_list);
+						blas->Build(p_device, p_command_list);
 					}
 				}
 
@@ -1990,7 +1957,7 @@ namespace ngl
 
 		void RtSceneManager::DispatchRay(rhi::GraphicsCommandListDep* p_command_list, const DispatchRayParam& param)
 		{
-			if(!is_initialized_)
+			if (!is_initialized_ || !dynamic_tlas_ || !param.p_shader_table || !param.p_shader_table->shader_table_.IsValid())
 				return;
 			
 			const auto cb_index = frame_count_ % std::size(cbh_scene_view);

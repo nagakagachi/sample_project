@@ -72,13 +72,18 @@ namespace rhi
 
 		while (auto* e = frame_stack_[oldest_index].Pop())
 		{
+			const auto bytes = e->GetOwnedAllocationBytes();
 			delete e;
+			if (bytes)
+				pending_allocation_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
 		}
 	}
 
 	// 新規破棄オブジェクトのPush.
 	void GabageCollector::Enqueue(IRhiObject* p_obj)
 	{
+		if (const auto bytes = p_obj->GetOwnedAllocationBytes())
+			pending_allocation_bytes_.fetch_add(bytes, std::memory_order_relaxed);
 		frame_stack_[flip_index_.load()].Push(p_obj);
 	}
 }

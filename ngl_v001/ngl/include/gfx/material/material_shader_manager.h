@@ -138,6 +138,15 @@ namespace gfx
     private:
     };
 
+    // 表示用のワイヤフレームを描くマテリアルパス。
+    class MaterialPassPsoCreator_wireframe : public IMaterialPassPsoCreator
+    {
+    public:
+        static constexpr char k_name[] = "wireframe";
+        static constexpr auto k_color_format = rhi::EResourceFormat::Format_R10G10B10A2_UNORM;
+        rhi::RhiRef<rhi::GraphicsPipelineStateDep> Create(rhi::DeviceDep* p_device, const MaterialPassPsoDesc& pass_pso_desc) override;
+    };
+
     // DirectionalShadow Pass Pso Creator.
     class MaterialPassPsoCreator_d_shadow : public IMaterialPassPsoCreator
     {

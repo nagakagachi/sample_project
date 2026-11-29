@@ -1,6 +1,8 @@
 ﻿
 #include "gfx/resource/mesh_loader_assimp.h"
 
+#include <cstring>
+#include <filesystem>
 #include <numeric>
 
 #include "math/math.h"
@@ -56,24 +58,27 @@ namespace ngl
                 ai_mesh_read_options |= aiProcess_ConvertToLeftHanded;
             }
 
+            // OBJでは法線の省略が可能なので、標準マテリアル用に不足分を生成する。
+            const auto extension = std::filesystem::path(filename).extension().string();
+            if (_stricmp(extension.c_str(), ".obj") == 0)
+                ai_mesh_read_options |= aiProcess_GenSmoothNormals;
+
             Assimp::Importer asimporter;
             const aiScene* ai_scene = asimporter.ReadFile(
                 filename,
                 ai_mesh_read_options);
             if (!ai_scene)
             {
-                std::cout << "[ERROR][LoadMeshData] load failed " << filename << std::endl;
-                assert(false);
+                std::cerr << "[ERROR][LoadMeshData] " << filename << ": " << asimporter.GetErrorString() << std::endl;
                 return false;
             }
 
             std::vector<gfx::MeshShapeLayout> offset_info;
-            std::vector<assimp::MaterialTextureSet> material_info_array;
+            std::vector<assimp::MaterialTextureSet> material_info_array(ai_scene->mNumMaterials);
             std::vector<int> shape_material_index_array;
 
             offset_info.clear();
-            material_info_array.clear();
-            shape_material_index_array.clear();
+            shape_material_index_array.reserve(ai_scene->mNumMeshes);
 
             // 総数計算.
             constexpr int vtx_align = 16;
@@ -153,72 +158,61 @@ namespace ngl
                     total_size_in_byte += info.total_size_in_byte;
                 }
 
-                // ShapeのMaterial.
+                // Shapeの番号とAssimpのマテリアル番号はそれぞれ独立している。
+                const auto material_index = p_ai_mesh->mMaterialIndex;
+                if (material_index >= material_info_array.size())
                 {
-                    shape_material_index_array.push_back({});
-                    auto& shape_material_index = shape_material_index_array.back();
+                    std::cerr << "[ERROR][LoadMeshData] Invalid material index: " << filename << std::endl;
+                    return false;
+                }
+                shape_material_index_array.push_back(static_cast<int>(material_index));
+            }
 
-                    shape_material_index = static_cast<int>(p_ai_mesh->mMaterialIndex);
+            const auto get_texture = [](std::string& out_path, const aiMaterial& material, aiTextureType type)
+            {
+                aiString path;
+                if (material.GetTexture(type, 0, &path) != aiReturn_SUCCESS)
+                    return false;
+                out_path = path.C_Str();
+                return true;
+            };
+
+            // Assimpのマテリアル番号と同じ順序で、共有マテリアルを一度だけ取り込む。
+            for (unsigned int i = 0; i < ai_scene->mNumMaterials; ++i)
+            {
+                const auto& source_material = *ai_scene->mMaterials[i];
+                auto& material = material_info_array[i];
+                // BaseColor
+                if (!get_texture(material.tex_base_color, source_material, aiTextureType_BASE_COLOR))
+                {
+                    get_texture(material.tex_base_color, source_material, aiTextureType_DIFFUSE);  // 失敗したら別のBaseColor相当のタイプでリトライ.
                 }
 
-                // Material情報収集.
+                // Normal.
+                get_texture(material.tex_normal, source_material, aiTextureType_NORMALS);
+
+                bool is_specular_texture = true;
+                if (!get_texture(material.tex_metalness, source_material, aiTextureType_METALNESS))
                 {
-                    auto func_get_ai_material_texture = [](std::string& out_texture_path, const aiScene* ai_scene, unsigned int material_index, aiTextureType texture_type)
-                        -> bool
-                    {
-                        if (ai_scene->mNumMaterials > material_index)
-                        {
-                            const auto* p_ai_material = ai_scene->mMaterials[material_index];
-
-                            aiString tex_path;
-                            if (aiReturn::aiReturn_SUCCESS == p_ai_material->GetTexture(texture_type, 0, &tex_path))
-                            {
-                                out_texture_path = tex_path.C_Str();
-                                return true;
-                            }
-                        }
-                        out_texture_path = {};  // 無効はクリア.
-                        return false;
-                    };
-
-                    const auto ai_material_index = p_ai_mesh->mMaterialIndex;
-
-                    material_info_array.push_back({});
-                    auto& material = material_info_array.back();
-                    {
-                        // BaseColor
-                        if (!func_get_ai_material_texture(material.tex_base_color, ai_scene, ai_material_index, aiTextureType_BASE_COLOR))
-                        {
-                            func_get_ai_material_texture(material.tex_base_color, ai_scene, ai_material_index, aiTextureType_DIFFUSE);  // 失敗したら別のBaseColor相当のタイプでリトライ.
-                        }
-
-                        // Normal.
-                        func_get_ai_material_texture(material.tex_normal, ai_scene, ai_material_index, aiTextureType_NORMALS);
-
-                        bool is_specular_texture = true;
-                        if (!func_get_ai_material_texture(material.tex_metalness, ai_scene, ai_material_index, aiTextureType_METALNESS))
-                        {
-                            // Specularとして取れた場合も, RGBにORMが格納されたテクスチャが取れると思われる.
-                            // 普通?は aiTextureType_DIFFUSE_ROUGHNESS 等で同じ値が取れるはずだが, Specularとして取得できる場合は aiTextureType_DIFFUSE_ROUGHNESS で有効値がとれない場合がある.
-                            // その場合は自前で Roughness(ORM) として利用するように処理を追加する(後段).
-                            is_specular_texture = func_get_ai_material_texture(material.tex_metalness, ai_scene, ai_material_index, aiTextureType_SPECULAR);  // 失敗したら別のMetalness相当のタイプでリトライ.
-                        }
-                        bool is_valid_roughness_texture = true;
-                        if (!func_get_ai_material_texture(material.tex_roughness, ai_scene, ai_material_index, aiTextureType_DIFFUSE_ROUGHNESS))
-                        {
-                            is_valid_roughness_texture = func_get_ai_material_texture(material.tex_roughness, ai_scene, ai_material_index, aiTextureType_SHININESS);  // 失敗したら別のRoughness相当のタイプでリトライ.
-                        }
-
-                        //	METALNESS相当のテクスチャが aiTextureType_SPECULAR が取得できた場合はそのテクスチャのRGBチャンネルが ORM となっている模様(Lumberyard Bistro).
-                        //	その場合はaiTextureType_DIFFUSE_ROUGHNESS が有効値(同じORMテクスチャパス)が取得出来ないことがあるため, 自前でRoughnessにSpecular(ORM)を設定する.
-                        if (!is_valid_roughness_texture && is_specular_texture)
-                        {
-                            material.tex_roughness = material.tex_metalness;
-                        }
-
-                        func_get_ai_material_texture(material.tex_occlusion, ai_scene, ai_material_index, aiTextureType_AMBIENT_OCCLUSION);
-                    }
+                    // Specularとして取れた場合も, RGBにORMが格納されたテクスチャが取れると思われる.
+                    // 普通?は aiTextureType_DIFFUSE_ROUGHNESS 等で同じ値が取れるはずだが, Specularとして取得できる場合は aiTextureType_DIFFUSE_ROUGHNESS で有効値がとれない場合がある.
+                    // その場合は自前で Roughness(ORM) として利用するように処理を追加する(後段).
+                    is_specular_texture = get_texture(material.tex_metalness, source_material, aiTextureType_SPECULAR);  // 失敗したら別のMetalness相当のタイプでリトライ.
                 }
+                bool is_valid_roughness_texture = true;
+                if (!get_texture(material.tex_roughness, source_material, aiTextureType_DIFFUSE_ROUGHNESS))
+                {
+                    is_valid_roughness_texture = get_texture(material.tex_roughness, source_material, aiTextureType_SHININESS);  // 失敗したら別のRoughness相当のタイプでリトライ.
+                }
+
+                //	METALNESS相当のテクスチャが aiTextureType_SPECULAR が取得できた場合はそのテクスチャのRGBチャンネルが ORM となっている模様(Lumberyard Bistro).
+                //	その場合はaiTextureType_DIFFUSE_ROUGHNESS が有効値(同じORMテクスチャパス)が取得出来ないことがあるため, 自前でRoughnessにSpecular(ORM)を設定する.
+                if (!is_valid_roughness_texture && is_specular_texture)
+                {
+                    material.tex_roughness = material.tex_metalness;
+                }
+
+                get_texture(material.tex_occlusion, source_material, aiTextureType_AMBIENT_OCCLUSION);
             }
 
             // このメッシュの全情報を格納するメモリを確保.

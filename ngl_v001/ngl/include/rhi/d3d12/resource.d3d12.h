@@ -92,6 +92,7 @@ namespace ngl
 			const Desc& GetDesc() const { return desc_; }
 
 			ID3D12Resource* GetD3D12Resource() const;
+			u64 GetOwnedAllocationBytes() const override { return IsValid() ? owned_allocation_bytes_ : 0; }
 
 		public:
 			u32 GetBufferSize() const { return allocated_byte_size_; }
@@ -104,6 +105,7 @@ namespace ngl
 
 			void*		map_ptr_ = nullptr;
 
+			u64 owned_allocation_bytes_ = 0;
 			Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
 		};
 
@@ -225,6 +227,7 @@ namespace ngl
 			
 		public:
 			ID3D12Resource* GetD3D12Resource() const;
+			u64 GetOwnedAllocationBytes() const override { return IsValid() ? owned_allocation_bytes_ : 0; }
 		public:
 			u32 GetBufferSize() const { return allocated_byte_size_; }
 
@@ -263,6 +266,7 @@ namespace ngl
 
 			void* map_ptr_ = nullptr;
 
+			u64 owned_allocation_bytes_ = 0;
 			Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
 		};
 

@@ -646,6 +646,38 @@ namespace ngl::test
 					}
 				}
 
+                // 履歴用の照明バッファを汚さないよう、最終合成後に線を重ねる。
+                if (render_frame_desc.debugview_mesh_wireframe && !k_force_skip_all_pass_render &&
+                    !h_swapchain.IsInvalid() &&
+                    rtg_builder.GetResourceHandleDesc(h_swapchain).desc.format == gfx::MaterialPassPsoCreator_wireframe::k_color_format)
+                {
+                    class TaskMeshWireframe : public rtg::IGraphicsTaskNode
+                    {
+                    public:
+                        TaskMeshWireframe() { SetDebugNodeName("Mesh Wireframe"); }
+                    };
+                    auto* task_wireframe = rtg_builder.AppendTaskNode<TaskMeshWireframe>();
+                    const auto h_color = rtg_builder.RecordResourceAccess(*task_wireframe, h_swapchain, rtg::AccessType::RENDER_TARGET);
+                    const auto h_depth = rtg_builder.RecordResourceAccess(*task_wireframe, task_depth->h_depth_, rtg::AccessType::DEPTH_TARGET);
+                    rtg_builder.RegisterTaskNodeRenderFunction(task_wireframe,
+                        [task_wireframe, h_color, h_depth, scene_cb_h, p_scene](rtg::RenderTaskGraphBuilder& builder, rtg::TaskGraphicsCommandListAllocator allocator)
+                        {
+                            allocator.Alloc(1);
+                            auto* command_list = allocator.GetOrCreate(0);
+                            NGL_RHI_GPU_SCOPED_EVENT_MARKER(command_list, "Mesh Wireframe");
+                            const auto color = builder.GetAllocatedResource(task_wireframe, h_color);
+                            const auto depth = builder.GetAllocatedResource(task_wireframe, h_depth);
+                            const rhi::RenderTargetViewDep* rtv = color.rtv_.Get();
+                            command_list->SetRenderTargets(&rtv, 1, depth.dsv_.Get());
+                            gfx::helper::SetFullscreenViewportAndScissor(command_list, depth.tex_->GetWidth(), depth.tex_->GetHeight());
+
+                            gfx::RenderMeshResource resources = {};
+                            resources.cbv_sceneview = {"cb_ngl_sceneview", &scene_cb_h->cbv};
+                            gfx::RenderMeshWithMaterial(*command_list, gfx::MaterialPassPsoCreator_wireframe::k_name,
+                                p_scene->gfx_scene_, p_scene->mesh_proxy_id_array_, resources);
+                        });
+                }
+
 				// ImGuiの描画用Taskを登録.
 				if(!h_swapchain.IsInvalid())
 				{

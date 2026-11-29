@@ -1,7 +1,9 @@
 ﻿#pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "math/math.h"
@@ -244,12 +246,14 @@ namespace ngl
 		public:
 			struct LoadDesc
 			{
-				int dummy;
+				// LoadResourceの呼び出し中に生成する。生成入力はここで消費する。
+				std::function<bool(ResMeshData&, rhi::DeviceDep*)> generate;
 			};
 
-			ResMeshData()
-			{
-			}
+			ResMeshData() = default;
+
+			// 同じアドレスに再生成したメッシュも異なる実体として扱う。
+			u64 GetInstanceId() const { return instance_id_; }
 			~ResMeshData()
 			{
 			}
@@ -261,6 +265,10 @@ namespace ngl
 			MeshData data_ = {};
 			std::vector<SurfaceMaterialInfo> material_data_array_;
 			std::vector<int> shape_material_index_array_;
+
+		private:
+			inline static std::atomic<u64> next_instance_id_ = 0;
+			const u64 instance_id_ = next_instance_id_.fetch_add(1, std::memory_order_relaxed);
 		};
 	}
 }

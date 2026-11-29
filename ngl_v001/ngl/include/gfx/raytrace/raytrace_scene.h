@@ -480,10 +480,8 @@ namespace ngl
 			bool is_initialized_ = false;
 			uint32_t frame_count_ = 0;
 
-			// MeshPtrからBLASへのMap.
-			std::unordered_map<const ResMeshData*, int> mesh_to_blas_id_;
-			// 動的更新でのBLAS管理.
-			std::vector<std::shared_ptr<RtBlas>> dynamic_scene_blas_array_;
+			// シーンが参照するメッシュ実体ごとのBLAS。
+			std::unordered_map<u64, std::shared_ptr<RtBlas>> scene_mesh_blas_;
 
 			// 動的更新TLAS.
 			std::shared_ptr<RtTlas> dynamic_tlas_ = {};

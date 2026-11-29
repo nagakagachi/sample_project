@@ -16,7 +16,7 @@
 namespace
 {
 	constexpr char k_mesh_cache_magic[4] = {'N', 'G', 'L', 'M'};
-	constexpr ngl::u32 k_mesh_cache_version = 1;
+	constexpr ngl::u32 k_mesh_cache_version = 2;
 	constexpr const char* k_mesh_cache_dir = "../ngl/data/cache";
 
 	struct MeshCacheHeader
@@ -194,7 +194,10 @@ namespace
 
 		if (memcmp(header.magic, k_mesh_cache_magic, sizeof(k_mesh_cache_magic)) != 0)
 			return false;
-		if (header.version != k_mesh_cache_version)
+		const bool legacy_material_order = header.version == 1;
+		if (header.version != k_mesh_cache_version && !legacy_material_order)
+			return false;
+		if (legacy_material_order && header.shape_count != header.material_count)
 			return false;
 		if (header.source_hash != expected_hash)
 			return false;
@@ -213,6 +216,11 @@ namespace
 		{
 			int index = 0;
 			if (!ReadPod(file_data, offset, index))
+				return false;
+			// 旧形式ではマテリアル本体がShape順で、保存された番号はAssimp側の番号だった。
+			if (legacy_material_order)
+				index = static_cast<int>(i);
+			if (index < 0 || static_cast<ngl::u32>(index) >= header.material_count)
 				return false;
 			out_shape_material_index[i] = index;
 		}
@@ -318,6 +326,10 @@ namespace res
 	// Mesh Load 実装部.
 	bool ResourceManager::LoadResourceImpl(rhi::DeviceDep* p_device, gfx::ResMeshData* p_res, gfx::ResMeshData::LoadDesc* p_desc)
 	{
+		// 生成リソースはファイルの読み込みとキャッシュを経由しない。
+		if (p_desc && p_desc->generate)
+			return p_desc->generate(*p_res, p_device);
+
 		// glTFなどに含まれるマテリアル情報も読み取り. テクスチャの読み込みは別途にするか.
 		std::vector<assimp::MaterialTextureSet> material_array = {};
 		std::vector<int> shape_material_index_array = {};

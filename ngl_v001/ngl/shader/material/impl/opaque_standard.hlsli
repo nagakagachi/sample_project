@@ -14,6 +14,7 @@
     <pass name="depth" />
     <pass name="gbuffer" />
     <pass name="d_shadow" />
+    <pass name="wireframe" />
 
     <vs_in name="NORMAL" optional="false" />
     <vs_in name="TANGENT" optional="true" />

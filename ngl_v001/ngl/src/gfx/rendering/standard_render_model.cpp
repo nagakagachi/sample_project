@@ -64,8 +64,13 @@ namespace ngl::gfx
         auto default_black_tex_srv  = GlobalRenderResource::Instance().default_resource_.tex_black->ref_view_;
         auto default_normal_tex_srv = GlobalRenderResource::Instance().default_resource_.tex_default_normal->ref_view_;
 
-        const auto& shape_mat_index = res_mesh_->shape_material_index_array_[arg.shape_index];
-        const auto& mat_data        = material_array_[shape_mat_index];
+        const auto& material_indices = res_mesh_->shape_material_index_array_;
+        const int material_index = static_cast<size_t>(arg.shape_index) < material_indices.size()
+            ? material_indices[arg.shape_index] : -1;
+        // マテリアル割り当てがない生成Shapeは既定のテクスチャで描画する。
+        static const StandardRenderMaterial default_material{};
+        const auto& mat_data = static_cast<size_t>(material_index) < material_array_.size()
+            ? material_array_[material_index] : default_material;
 
         arg.pso->SetView(arg.desc_set, "samp_default", GlobalRenderResource::Instance().default_resource_.sampler_linear_wrap.Get());
         // テクスチャ設定テスト. このあたりはDescriptorSetDepに事前にセットしておきたい.

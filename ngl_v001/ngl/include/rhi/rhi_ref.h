@@ -32,6 +32,9 @@ namespace ngl
 			IRhiObject() {}
 			virtual ~IRhiObject() {}
 
+			// このオブジェクトが所有するGPUリソースの確保サイズ。
+			virtual u64 GetOwnedAllocationBytes() const { return 0; }
+
 
 			// 派生クラスで親Deviceを返す実装.
 			virtual IDevice* GetParentDeviceInreface() = 0;
